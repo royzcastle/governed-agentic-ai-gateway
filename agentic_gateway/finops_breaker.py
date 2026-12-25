@@ -1,6 +1,6 @@
-"""Per-tenant FinOps token/cost circuit breaker with automatic model-tier fallback routing."""
+"""Per-tenant FinOps token/cost circuit breaker with automatic model-tier fallback and post-call reconciliation."""
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 
 @dataclass
@@ -10,6 +10,7 @@ class TenantBudget:
     soft_throttle_ratio: float = 0.75
     spent_usd: float = 0.0
     request_count: int = 0
+    window_day: str = ""
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ MODEL_COST_PER_1K = {
 
 
 class FinOpsCircuitBreaker:
-    """Prevents runaway agentic loops by downgrading model tiers at soft threshold and tripping at hard cap."""
+    """Prevents runaway agentic loops via soft-throttle tier downgrade, hard caps, UTC day rollover, and token reconciliation."""
 
     def __init__(self, budgets: Dict[str, TenantBudget]):
         self._budgets = budgets
@@ -39,11 +40,21 @@ class FinOpsCircuitBreaker:
         tenant_id: str,
         requested_tier: str,
         est_tokens: int,
+        utc_day: Optional[str] = None,
     ) -> BudgetDecision:
+        if est_tokens < 0:
+            raise ValueError("est_tokens must be non-negative")
         if tenant_id not in self._budgets:
             return BudgetDecision(False, "none", 0.0, 0.0, "Unknown tenant budget")
 
         b = self._budgets[tenant_id]
+        if utc_day and b.window_day and utc_day != b.window_day:
+            b.spent_usd = 0.0
+            b.request_count = 0
+            b.window_day = utc_day
+        elif utc_day and not b.window_day:
+            b.window_day = utc_day
+
         tier = requested_tier if requested_tier in MODEL_COST_PER_1K else "standard"
         ratio = b.spent_usd / b.daily_usd_cap if b.daily_usd_cap > 0 else 1.0
 
@@ -95,3 +106,20 @@ class FinOpsCircuitBreaker:
             remaining_usd=round(max(0.0, b.daily_usd_cap - b.spent_usd), 6),
             reason=reason,
         )
+
+    def reconcile_actual_tokens(
+        self,
+        tenant_id: str,
+        estimated_cost_usd: float,
+        actual_tokens: int,
+        assigned_tier: str,
+    ) -> float:
+        """True-up pre-authorized estimated cost against post-execution actual token usage."""
+        if actual_tokens < 0:
+            raise ValueError("actual_tokens must be non-negative")
+        b = self._budgets[tenant_id]
+        rate = MODEL_COST_PER_1K.get(assigned_tier, MODEL_COST_PER_1K["standard"])
+        actual_cost = round((actual_tokens / 1000.0) * rate, 6)
+        delta = round(actual_cost - estimated_cost_usd, 6)
+        b.spent_usd = round(max(0.0, b.spent_usd + delta), 6)
+        return b.spent_usd
